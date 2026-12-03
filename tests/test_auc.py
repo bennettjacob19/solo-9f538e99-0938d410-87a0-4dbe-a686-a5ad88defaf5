@@ -285,6 +285,173 @@ def test_concurrent_ingest_and_summary(client):
     assert s["auc"] == pytest.approx(brute_auc(pos, neg))
 
 
+# ---------- 慢卡积压：查询只读到齐前缀，未到齐低分不复制但计入已接收数 ----------
+
+def rank_based_auc(pos_scores, neg_scores):
+    """O(N log N) 的 Mann-Whitney AUC（正高 1 分、同分半分），用于大规模对拍。"""
+    if not pos_scores or not neg_scores:
+        return None
+    order = sorted([(s, 0) for s in neg_scores] + [(s, 1) for s in pos_scores])
+    total = 0.0
+    i = 0
+    neg_before = 0  # 严格更低分的负例数
+    while i < len(order):
+        j = i
+        grp_neg = grp_pos = 0
+        while j < len(order) and order[j][0] == order[i][0]:
+            if order[j][1] == 0:
+                grp_neg += 1
+            else:
+                grp_pos += 1
+            j += 1
+        # 同分组内：正例 vs 更低负例得 1 分，vs 同组负例得半分
+        total += grp_pos * neg_before + 0.5 * grp_pos * grp_neg
+        neg_before += grp_neg
+        i = j
+    return total / (len(pos_scores) * len(neg_scores))
+
+
+def test_slow_rank_backlog_skips_not_arrived_scan_and_copy(client):
+    import time
+
+    rid = create_round(client, 2)
+
+    # rank0 快卡：一次性下探 20000 个分段（40000 正 + 60000 负），大部分是低分
+    fast_entries = [e(0.99 - 0.00004 * i, 2, 3) for i in range(20000)]
+    assert post_batch(client, rid, 0, 1, fast_entries).status_code == 202
+
+    # rank1 慢卡：只报到 0.95002（卡在网格点之间），水位被它顶在高位，
+    # 快卡 0.95002 以下的近 1.9 万个低分段全部未到齐
+    assert post_batch(client, rid, 1, 1, [e(0.95002, 5, 7)]).status_code == 202
+
+    t0 = time.perf_counter()
+    s = summary(client, rid)
+    elapsed = time.perf_counter() - t0
+
+    # 到齐分段只含严格高于水位的快卡高分前缀（i=0..999 共 1000 段），
+    # 慢卡自己的 0.95002 等于水位、未到齐；快卡其余 19000 低分一段都不出现
+    assert s["watermark"] == 0.95002
+    assert len(s["arrived"]["segments"]) == 1000
+    assert all(row["score"] > s["watermark"] for row in s["arrived"]["segments"])
+    assert s["arrived"]["pos_total"] == 2000 and s["arrived"]["neg_total"] == 3000
+
+    # 快卡已接收的低分样本仍计入各卡进度（reported_* 含未到齐部分）
+    ranks = {r["rank"]: r for r in s["ranks"]}
+    assert ranks[0]["reported_pos"] == 40000 and ranks[0]["reported_neg"] == 60000
+    assert ranks[1]["reported_pos"] == 5 and ranks[1]["reported_neg"] == 7
+    assert ranks[1]["min_score"] == 0.95002
+
+    # 查询工作量只与到齐前缀有关，不随快卡积压量线性膨胀（阈值留足 CI 余量）
+    assert elapsed < 2.0, f"summary 耗时 {elapsed:.3f}s，疑似仍在全量扫描复制"
+
+    # 慢卡下探到 0.50003 → 水位下降，更多快卡分段到齐；未到齐低分依旧不进回包
+    assert post_batch(client, rid, 1, 1, [e(0.50003, 1, 1)]).status_code == 202
+    s2 = summary(client, rid)
+    assert s2["watermark"] == 0.50003
+    # 快卡 i=0..12249（12250 段，最低 0.50004）到齐，加慢卡 0.95002 一段
+    assert len(s2["arrived"]["segments"]) == 12251
+    assert all(row["score"] > s2["watermark"] for row in s2["arrived"]["segments"])
+    ranks2 = {r["rank"]: r for r in s2["ranks"]}
+    assert ranks2[1]["reported_pos"] == 6 and ranks2[1]["reported_neg"] == 8
+
+    # 收齐后全量 AUC 与排序法 Mann-Whitney 对拍一致
+    post_batch(client, rid, 0, 1, [], done=True)
+    post_batch(client, rid, 1, 1, [], done=True)
+    s3 = summary(client, rid)
+    assert s3["complete"] is True and s3["watermark"] is None
+    assert s3["arrived"]["pos_total"] == 40000 + 6
+    assert s3["arrived"]["neg_total"] == 60000 + 8
+
+    pos, neg = [], []
+    for row in fast_entries:
+        pos += [row["score"]] * row["pos"]
+        neg += [row["score"]] * row["neg"]
+    pos += [0.95002] * 5 + [0.50003]
+    neg += [0.95002] * 7 + [0.50003]
+    assert s3["auc"] == pytest.approx(rank_based_auc(pos, neg))
+
+
+# ---------- 查询途中换发：读取不阻塞写入，回包始终自洽，旧贡献撤下、他卡保留 ----------
+
+def test_reissue_during_concurrent_queries(client):
+    rid = create_round(client, 2)
+    post_batch(client, rid, 0, 1, [e(0.9, 2, 1), e(0.6, 1, 1)], done=True)
+    post_batch(client, rid, 1, 1, [e(0.8, 3, 2), e(0.5, 1, 1)])
+
+    errors = []
+    stop = threading.Event()
+
+    def reader():
+        try:
+            while not stop.is_set():
+                r = client.get(f"/rounds/{rid}/summary")
+                assert r.status_code == 200, r.text
+                s = r.json()
+                # 同一回包必须自洽：到齐段计数之和等于 totals，且都严格越过水位
+                segs = s["arrived"]["segments"]
+                assert sum(x["pos"] for x in segs) == s["arrived"]["pos_total"]
+                assert sum(x["neg"] for x in segs) == s["arrived"]["neg_total"]
+                if s["watermark"] is not None:
+                    assert all(x["score"] > s["watermark"] for x in segs)
+                # 每卡 reported_* 非负且与 attempt/done 状态一致
+                for rv in s["ranks"]:
+                    assert rv["reported_pos"] >= 0 and rv["reported_neg"] >= 0
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    readers = [threading.Thread(target=reader) for _ in range(3)]
+    for t in readers:
+        t.start()
+
+    # 换发撤下 rank1 旧尝试 → 用新 attempt 重报 → 再次换发重报，全程查询不断
+    assert client.post(f"/rounds/{rid}/ranks/1/reissue").status_code == 200
+    assert post_batch(client, rid, 1, 1, [e(0.8, 1, 0)]).status_code == 409  # 旧 attempt 拒收
+    post_batch(client, rid, 1, 2, [e(0.8, 1, 1), e(0.5, 0, 1)])
+
+    assert client.post(f"/rounds/{rid}/ranks/1/reissue").status_code == 200
+    post_batch(client, rid, 1, 3, [e(0.8, 2, 2), e(0.4, 1, 1)], done=True)
+
+    stop.set()
+    for t in readers:
+        t.join()
+    assert not errors
+
+    s = summary(client, rid)
+    assert s["complete"] is True
+    ranks = {r["rank"]: r for r in s["ranks"]}
+    # rank0 已报数据全程有效；rank1 只保留 attempt=3 的贡献，旧尝试全部撤下
+    assert ranks[0]["attempt"] == 1 and ranks[0]["reported_pos"] == 3
+    assert ranks[1]["attempt"] == 3 and ranks[1]["reported_pos"] == 3
+    expected = brute_auc([0.9, 0.9, 0.6, 0.8, 0.8, 0.4],
+                         [0.9, 0.6, 0.8, 0.8, 0.4])
+    assert s["auc"] == pytest.approx(expected)
+
+
+# ---------- 低分段新到齐：高分段配对得分须计入新到齐负例 ----------
+
+def test_newly_arrived_low_negatives_recompute_high_pair_scores(client):
+    rid = create_round(client, 1)
+    # 单卡先越过 0.8 → 水位 0.8，仅 0.9 到齐（2 正），下方暂无到齐负例
+    post_batch(client, rid, 0, 1, [e(0.9, 2, 0), e(0.8, 1, 0)])
+    s = summary(client, rid)
+    assert s["watermark"] == 0.8
+    high = {x["score"]: x for x in s["arrived"]["segments"]}
+    assert list(high) == [0.9]
+    assert high[0.9]["pair_score"] == 0.0
+
+    # 继续下探到 0.6（0.7 段带 5 个负例）→ 水位降到 0.6，0.8/0.7 新到齐；
+    # 0.9 的正例要与新到齐的 5 个负例配对，高分段 pair_score 在新视图上重算
+    post_batch(client, rid, 0, 1, [e(0.7, 0, 5), e(0.6, 1, 0)])
+    s = summary(client, rid)
+    assert s["watermark"] == 0.6
+    segs = {x["score"]: x for x in s["arrived"]["segments"]}
+    assert sorted(segs) == [0.7, 0.8, 0.9]
+    assert segs[0.9]["pair_score"] == 2 * 5 + 0.5 * 2 * 0  # 10.0：计入 0.7 的 5 个负例
+    assert segs[0.8]["pair_score"] == 1 * 5                  # 5.0：0.8 段 1 正，下方 5 负
+    assert s["arrived"]["pair_score_total"] == 15.0
+    assert s["arrived"]["neg_total"] == 5
+
+
 # ---------- /docs 可用 ----------
 
 def test_docs_page_served(client):
